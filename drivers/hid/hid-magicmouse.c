@@ -276,6 +276,9 @@ struct effect_job {
  *             on the standard MTP report (T6041, J616s).
  * @mtp_palm_size: Whether a tool area alone marks an MTP contact as a palm.
  * @mtp_palm_ids: MTP contact IDs reported as palms until they lift.
+ * @mtp_states: Whether the standard MTP records' touch states are trusted:
+ *              only contacts on the surface are reported, each in the slot
+ *              of its firmware path ID (apple,touch-states).
  * @ntouches: Number of touches in most recent touch report.
  * @scroll_accel: Number of consecutive scroll motions.
  * @scroll_jiffies: Time of last scroll motion.
@@ -310,6 +313,7 @@ struct magicmouse_sc {
 	bool mtp_palms;
 	bool mtp_palm_size;
 	DECLARE_BITMAP(mtp_palm_ids, U8_MAX + 1);
+	bool mtp_states;
 
 	int ntouches;
 	int scroll_accel;
@@ -1008,6 +1012,43 @@ static u8 magicmouse_mtp_contact_id(const struct tp_finger *f)
 	return le16_to_cpu(f->unknown1) & 0xff;
 }
 
+/*
+ * The high byte of a standard MTP record's first word is the contact's
+ * touch state. Decoded on a J815 (MTP firmware 6300.85.6) against macOS's
+ * own contact labels for the same frames (matched by path ID, state, finger
+ * and hand ID on every record): 1 start in range,
+ * 2 hover in range, 3 make touch, 4 touching, 5 break touch, 6 linger in
+ * range, 7 out of range. A finger approaching or leaving the pad (1, 2, 5,
+ * 6) still has a position and nonzero sizes, so the touch-size test alone
+ * reports it as a touch; only make touch and touching are on the surface.
+ * Any other state, including the zero-size records in state 0 that the J813
+ * sends between a contact's out of range and the next start under its path
+ * ID, is off the surface.
+ */
+#define MAGICMOUSE_MTP_STATE_MAKE_TOUCH		3
+#define MAGICMOUSE_MTP_STATE_TOUCHING		4
+#define MAGICMOUSE_MTP_STATE_OUT_OF_RANGE	7
+
+static u8 magicmouse_mtp_state(const struct tp_finger *f)
+{
+	return le16_to_cpu(f->unknown1) >> 8;
+}
+
+static bool magicmouse_mtp_on_surface(const struct magicmouse_sc *msc,
+				      const struct tp_finger *f)
+{
+	if (msc->mtp_states) {
+		switch (magicmouse_mtp_state(f)) {
+		case MAGICMOUSE_MTP_STATE_MAKE_TOUCH:
+		case MAGICMOUSE_MTP_STATE_TOUCHING:
+			break;
+		default:
+			return false;
+		}
+	}
+	return le16_to_int(f->touch_major) != 0;
+}
+
 static void magicmouse_mtp_update_palms(struct magicmouse_sc *msc,
 					const u8 *records, int count)
 {
@@ -1022,6 +1063,14 @@ static void magicmouse_mtp_update_palms(struct magicmouse_sc *msc,
 		id = magicmouse_mtp_contact_id(f);
 		class = le16_to_cpu(f->unknown2) & 0xff;
 		tool = le16_to_int(f->tool_major);
+		/*
+		 * Out of range ends the contact; the firmware may reuse its
+		 * path ID for a new contact in the very next report (40 times
+		 * in 10 minutes on a J815), which must not inherit the palm.
+		 */
+		if (msc->mtp_states &&
+		    magicmouse_mtp_state(f) == MAGICMOUSE_MTP_STATE_OUT_OF_RANGE)
+			continue;
 		if ((msc->mtp_palm_size && tool > MAGICMOUSE_MTP_PALM_TOOL_MAJOR) ||
 		    (class >= MAGICMOUSE_MTP_PALM_CLASS_MIN &&
 		     tool > MAGICMOUSE_MTP_CLASSED_PALM_TOOL_MAJOR) ||
@@ -1319,7 +1368,7 @@ static int magicmouse_raw_event_mtp(struct hid_device *hdev,
 	n = 0;
 	for (i = 0; i < tp_hdr->num_fingers; i++) {
 		f = (struct tp_finger *)(data + hdr_sz + i * touch_sz);
-		if (!msc->mtp_c1fe && le16_to_int(f->touch_major) == 0)
+		if (!msc->mtp_c1fe && !magicmouse_mtp_on_surface(msc, f))
 			continue;
 
 		hid_dbg(hdev, "ev x:%04x y:%04x\n", le16_to_int(f->abs_x),
@@ -1330,11 +1379,27 @@ static int magicmouse_raw_event_mtp(struct hid_device *hdev,
 		n++;
 	}
 
-	input_mt_assign_slots(input, msc->tracking_ids, msc->pos, n, 0);
+	if (!msc->mtp_states)
+		input_mt_assign_slots(input, msc->tracking_ids, msc->pos, n, 0);
 
 	for (i = 0; i < n; i++) {
 		int idx = map_contacs[i];
+
 		f = (struct tp_finger *)(data + hdr_sz + idx * touch_sz);
+		if (msc->mtp_states) {
+			/*
+			 * The firmware tracks each contact under a path ID
+			 * until it leaves the pad, so keep it in that ID's
+			 * slot: matching by distance hands a slot over when one
+			 * finger lifts as another lands in the same frame. Look
+			 * the slot up just before reporting it, so contacts
+			 * landing in the same frame get different free slots.
+			 */
+			msc->tracking_ids[i] =
+				input_mt_get_slot_by_key(input, magicmouse_mtp_contact_id(f));
+			if (msc->tracking_ids[i] < 0)
+				continue;
+		}
 		if (msc->mtp_c1fe) {
 			report_c1fe_finger_data(input, msc->tracking_ids[i], &msc->pos[i]);
 		} else {
@@ -2885,6 +2950,12 @@ static int magicmouse_probe(struct hid_device *hdev,
 		msc->mtp_palms = msc->mtp_palm_size ||
 				 (!msc->mtp_c1fe &&
 				  of_machine_is_compatible("apple,j616s"));
+		/*
+		 * The record's touch state and path ID (decoded on a J815
+		 * against macOS) are a property of the trackpad's firmware.
+		 */
+		msc->mtp_states = !msc->mtp_c1fe &&
+				  of_property_read_bool(np, "apple,touch-states");
 		of_node_put(np);
 
 		/*
