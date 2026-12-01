@@ -29,6 +29,10 @@
 static bool emulate_3button = true;
 module_param(emulate_3button, bool, 0644);
 
+static bool c1fe_touch_states;
+module_param(c1fe_touch_states, bool, 0444);
+MODULE_PARM_DESC(c1fe_touch_states, "Trust the J700 trackpad's touch states without apple,touch-states in the device tree (testing)");
+
 static bool dump_tp26_frames;
 module_param(dump_tp26_frames, bool, 0644);
 MODULE_PARM_DESC(dump_tp26_frames, "Log every Trackpad26 multi-touch frame as hex (debugging)");
@@ -2993,7 +2997,8 @@ static int magicmouse_probe(struct hid_device *hdev,
 		 * against macOS) are a property of the trackpad's firmware;
 		 * the J700 records carry them too.
 		 */
-		msc->mtp_states = of_property_read_bool(np, "apple,touch-states");
+		msc->mtp_states = of_property_read_bool(np, "apple,touch-states") ||
+				  (msc->mtp_c1fe && c1fe_touch_states);
 		of_node_put(np);
 
 		/*
